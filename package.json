@@ -85,5 +85,9 @@
   "dependencies": {
     "electron-updater": "^6.8.11",
     "ws": "^8.23.1"
+  },
+  "overrides": {
+    "tar": "^8.1.2",
+    "minimatch@^9.0.0 || ^10.0.0": "^11.0.10"
   }
 }
