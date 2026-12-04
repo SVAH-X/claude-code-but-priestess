@@ -68,6 +68,7 @@ function loadServer(t, { settings: settingsOverride } = {}) {
   };
   const setCalls = [];
   const sends = [];
+  let chatListener = null;
   const restores = [
     installModuleStub("../src/main/settings", {
       getAll: () => ({ ...values }),
@@ -80,7 +81,7 @@ function loadServer(t, { settings: settingsOverride } = {}) {
     }),
     installModuleStub("../src/main/vscode-chat", {
       init() {},
-      subscribe: () => () => {},
+      subscribe: (fn) => { chatListener = fn; return () => {}; },
       getHistory: () => [],
       hasPreviousConversation: () => false,
       isBusy: () => false,
@@ -111,6 +112,7 @@ function loadServer(t, { settings: settingsOverride } = {}) {
   const portFile = path.join(tmp, "ws-port.json");
   return {
     server, portFile, values, setCalls, sends, calls,
+    emitChat: (event) => chatListener(event),
     readPortFile: () => JSON.parse(fs.readFileSync(portFile, "utf8")),
     ready: () => waitFor(() => server.getPort() !== null && fs.existsSync(portFile)),
   };
@@ -412,4 +414,27 @@ test("restart() evicts old clients with a reason and rotates port and token", as
   const stopped = env.server;
   stopped.stop();
   assert.equal(fs.existsSync(env.portFile), false);
+});
+
+test("VS Code chat events reach the windows, the queue count included", async (t) => {
+  const env = loadServer(t);
+  await env.ready();
+  const { port, token } = env.readPortFile();
+  const c = await connect(t, port, token);
+  // The handshake sends its own snapshot (history, settings, an idle status);
+  // only what arrives after it is the relay.
+  await waitFor(() => c.inbox.some((m) => m.type === "chat:status"));
+  const before = c.inbox.length;
+  env.emitChat({ kind: "queue", length: 2 });
+  env.emitChat({ kind: "status", status: "running", provider: "claude" });
+  await waitFor(() => c.inbox.length >= before + 2);
+  const relayed = c.inbox.slice(before);
+  assert.deepEqual(relayed.map((m) => m.type), ["chat:queue", "chat:status"], "in order");
+  assert.equal(relayed[0].length, 2);
+  assert.equal(relayed[1].status, "running");
+
+  // The history snapshot says whether a turn is running, for a view opened mid-turn.
+  c.send({ type: "chat:get-history", reqId: "h1" });
+  const hist = await c.reply("h1");
+  assert.equal(hist.busy, false);
 });

@@ -55,6 +55,9 @@ const RENDERER_TEXT = {
     cancelled: "已停止。",
     sprite_load_failed: "角色立绘加载失败。",
     no_cli: "未检测到 CLI",
+    attach_title: "添加文件 / 图片（也可拖入）",
+    attachment_preview_title: (name) => `点击预览：${name}`,
+    attachment_open_title: (p) => `点击打开：${p}`,
     cwd_home: (p) => `${p} · $HOME · 右键托盘菜单设置`,
     cwd_queue: (n) => `${n} 排队中`,
     cwd_running: "发送中",
@@ -92,6 +95,9 @@ const RENDERER_TEXT = {
     cancelled: "Stopped.",
     sprite_load_failed: "Failed to load character sprites.",
     no_cli: "No CLI detected",
+    attach_title: "Attach files or images (or drop them here)",
+    attachment_preview_title: (name) => `Click to preview: ${name}`,
+    attachment_open_title: (p) => `Click to open: ${p}`,
     cwd_home: (p) => `${p} · $HOME · right-click tray to set`,
     cwd_queue: (n) => `${n} queued`,
     cwd_running: "sending",
@@ -142,6 +148,7 @@ function applyL10n() {
   if (closeBtn) closeBtn.title = t("btn_close_title");
   if (openInBrowserBtn) { openInBrowserBtn.textContent = t("preview_open"); openInBrowserBtn.title = t("preview_open_title"); }
   if (closePreviewBtn) closePreviewBtn.title = t("preview_close_title");
+  if (attachBtn) { attachBtn.title = t("attach_title"); attachBtn.setAttribute("aria-label", t("attach_title")); }
   for (const btn of chatStream?.querySelectorAll(".apply-fix-btn") || []) labelApplyButton(btn);
 }
 
@@ -475,7 +482,16 @@ let pendingOutfit = null;
 let outfitLoadToken = 0;
 
 async function applyOutfit(outfit) {
-  if (outfit === loadedOutfit || outfit === pendingOutfit) return;
+  if (outfit === pendingOutfit) return;
+  if (outfit === loadedOutfit) {
+    // Switching back while another outfit is still loading: cancel that load,
+    // or it would land after this switch and win.
+    if (pendingOutfit !== null) {
+      outfitLoadToken += 1;
+      pendingOutfit = null;
+    }
+    return;
+  }
   pendingOutfit = outfit;
   const token = ++outfitLoadToken;
   try {
@@ -1022,6 +1038,14 @@ async function handleHeaderPointerDown(event) {
 
 function handleHeaderPointerMove(event) {
   if (!isWindowMoving) return;
+  // Windows drags run without pointer capture (see handleHeaderPointerDown),
+  // so a release outside the window never reaches us; the next move over it
+  // arrives with no button held. End the drag there instead of letting the
+  // popover follow the cursor until the next click.
+  if (IS_WINDOWS && event.buttons === 0) {
+    handleHeaderPointerUpOnce(event);
+    return;
+  }
   if (!Number.isFinite(winMoveStartX)) return;
 
   const dx = event.screenX - winMoveStartScreenX;
@@ -1186,8 +1210,11 @@ function inlineMd(text) {
 function renderMarkdown(input) {
   if (!input) return "";
   const codeBlocks = [];
+  // Form feeds delimit the placeholders below; one in the text itself (a
+  // quoted file, model output) could name a block that doesn't exist, and the
+  // lookup threw, taking the whole chat render down. They render as nothing.
   // Pull out fenced blocks first so other rules don't munge their contents.
-  let src = String(input).replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+  let src = String(input).replace(/\f/g, "").replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
     codeBlocks.push({ lang: lang.toLowerCase(), code });
     return `\fCB${codeBlocks.length - 1}\f`;
   });
@@ -1335,7 +1362,7 @@ function renderAttachmentList(paths) {
     if (/\.(png|jpe?g|gif|webp|bmp|heic|heif|tiff?)$/i.test(p)) {
       const fig = document.createElement("div");
       fig.className = "msg-attachment image";
-      fig.title = "点击预览：" + name;
+      fig.title = t("attachment_preview_title", name);
       const img = document.createElement("img");
       img.alt = name;
       fig.appendChild(img);
@@ -1367,7 +1394,7 @@ function renderAttachmentList(paths) {
       const chip = document.createElement("div");
       chip.className = "msg-attachment file";
       chip.textContent = name;
-      chip.title = "点击打开：" + p;
+      chip.title = t("attachment_open_title", p);
       chip.addEventListener("click", () => window.chatApi?.openAttachment?.(p));
       wrap.appendChild(chip);
     }
@@ -1474,7 +1501,11 @@ function buildMsgEl(msg, applyTarget = null) {
       el.append(badge);
     }
   } else if (msg.role === "assistant") {
-    const isStreaming = chatRunning && msg.id === currentAssistantId;
+    // A reply the typewriter is still revealing renders as streaming even once
+    // the turn has ended: the final markdown waits until the buffer drains
+    // (tickTyping), or the tail would be typed out again after it.
+    const typing = typingState.get(msg.id);
+    const isStreaming = (chatRunning && msg.id === currentAssistantId) || Boolean(typing && typing.buffer);
     const isThinking = isStreaming && !(msg.text || "").trim();
     if (isThinking) {
       renderThinkingBubble(el);
@@ -1485,7 +1516,7 @@ function buildMsgEl(msg, applyTarget = null) {
       // the already-revealed portion so the buffer can finish typing it out —
       // dumping the full text here would let tickTyping re-append the tail and
       // duplicate it.
-      const s = typingState.get(msg.id);
+      const s = typing;
       const full = msg.text || "";
       const revealed =
         s && s.buffer && full.length >= s.buffer.length && full.endsWith(s.buffer)
@@ -1787,11 +1818,16 @@ function tickTyping(messageId) {
     return;
   }
 
-  // Buffer drained AND the stream is finished — clean up the cursor and let
-  // setRunning's deferred render (if any) promote plain text to markdown.
+  // Buffer drained AND the stream is finished — clean up the cursor and
+  // promote the plain text to markdown: when setRunning deferred it, or when
+  // the history already holds everything typed (a view that never saw the
+  // turn start). Chunks don't update lastHistory, so re-rendering a stale
+  // snapshot mid-turn would wipe the text just typed.
   removeCursor(el);
   typingState.delete(messageId);
-  if (pendingFinalRender && typingState.size === 0) {
+  if (typingState.size > 0) return;
+  const entry = lastHistory.find((m) => m.id === messageId);
+  if (pendingFinalRender || (entry && entry.text && el.textContent === entry.text)) {
     pendingFinalRender = false;
     renderHistory(lastHistory);
   }
@@ -2029,7 +2065,14 @@ composer.addEventListener("submit", async (event) => {
   }, 200);
   const result = await window.chatApi.send(text, files);
   if (result?.ok === false) {
-    showBubble(t("send_failed", result.reason), 3000);
+    // The message never left: give the draft back unless he already started
+    // a new one.
+    if (!composerInput.value.trim()) {
+      composerInput.value = text;
+      autosizeInput();
+      if (files.length && !pendingAttachments.length) addAttachments(files);
+    }
+    showBubble(t("send_failed", result.reason || "?"), 3000);
   }
 });
 
@@ -2128,7 +2171,12 @@ window.chatApi.onMood?.((payload) => {
 // She spoke on her own (proactive care). The message itself arrives via
 // onHistory; here just let her face react the way a finished reply does.
 window.chatApi.onProactive?.((payload) => {
-  if (!payload?.spoke) return;
+  if (!payload?.spoke) {
+    // She stayed quiet: drop the face the silent turn picked, or the
+    // Doctor's next reply would settle into it.
+    pendingModelMood = null;
+    return;
+  }
   resetInactivityTimers();
   flashPunch(0.08);
   const target = pendingModelMood || "happy";
@@ -2166,8 +2214,8 @@ function refreshComposerMeta() {
   backendReady = !availability || (availability.availableProviders || []).length > 0;
   const provider = backendReady
     ? providerInfo?.shortLabel ||
-      (activeProvider === "codex" ? "Codex" : activeProvider ? "Claude" : "No CLI")
-    : "No CLI";
+      (activeProvider === "codex" ? "Codex" : activeProvider ? "Claude" : t("no_cli"))
+    : t("no_cli");
   const cwd = (payload?.chatCwd || "").trim();
   const queueSuffix = queueLength > 0 ? ` · ${t("cwd_queue", queueLength)}` : "";
   const runningSuffix = chatRunning ? ` · ${t("cwd_running")}` : "";

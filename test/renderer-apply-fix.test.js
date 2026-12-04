@@ -103,4 +103,15 @@ for (const [name, file] of Object.entries(COPIES)) {
     assert.match(api.RENDERER_TEXT.zh.apply_fix_title("b.js"), /b\.js/);
     assert.match(api.RENDERER_TEXT.en.apply_fix_title("b.js"), /b\.js/);
   });
+
+  test(`${name}: a form feed in the text cannot name a placeholder block`, () => {
+    const { api } = load(file, { applyFix() {} });
+    // \f delimits the code/list placeholders; a literal one used to look up a
+    // block that does not exist and throw, breaking the whole chat render.
+    assert.equal(api.renderMarkdown("text \fCB3\f more"), "text CB3 more");
+    assert.equal(api.renderMarkdown("text \fHB9\f more"), "text HB9 more");
+    const html = api.renderMarkdown("- item \fCB0\f\n\n```js\nx\n```");
+    assert.match(html, /<li>item CB0<\/li>/);
+    assert.match(html, /<code class="lang-js">x\n<\/code>/);
+  });
 }

@@ -37,7 +37,7 @@ const presetValues = CLAUDE_MODEL_PRESETS
 
 test("the Claude model menu offers the current lineup and its aliases", () => {
   for (const model of ["", "fable", "opus", "sonnet", "haiku",
-    "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]) {
+    "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]) {
     assert.ok(presetValues.includes(model), `missing ${model || "(default)"}`);
   }
   assert.equal(new Set(presetValues).size, presetValues.length, "duplicate preset");
@@ -53,15 +53,21 @@ test("retired, deprecated and dated Claude ids are not offered", () => {
   }
   for (const model of presetValues) {
     assert.doesNotMatch(model, /-\d{8}$/, `${model} pins a dated snapshot`);
-    assert.doesNotMatch(model, /^claude-(3|sonnet-4-0|opus-4-[015])/, `${model} is retired or deprecated`);
+    assert.doesNotMatch(model, /^claude-(3|sonnet-4-[05]|opus-4-[015]|(opus|sonnet)-4-2025)/, `${model} is retired or deprecated`);
   }
 });
 
 test("saved Claude models migrate off retired and dated ids", () => {
   assert.equal(migrateClaudeModel("claude-opus-4-1-20250805"), "");
+  assert.equal(migrateClaudeModel("claude-sonnet-4-5"), "");
+  assert.equal(migrateClaudeModel("claude-sonnet-4-5-20250929"), "");
+  assert.equal(migrateClaudeModel(" claude-3-7-sonnet-20250219 "), "");
   assert.equal(migrateClaudeModel("claude-haiku-4-5-20251001"), "claude-haiku-4-5");
-  // Still-served ids and free-form custom values are left alone.
+  // Still-served ids (even ones the menu no longer lists) and free-form
+  // custom values are left alone.
   assert.equal(migrateClaudeModel("claude-opus-4-7"), "claude-opus-4-7");
+  assert.equal(migrateClaudeModel("claude-opus-4-8"), "claude-opus-4-8");
+  assert.equal(migrateClaudeModel("claude-fable-5"), "claude-fable-5");
   assert.equal(migrateClaudeModel("deepseek-chat"), "deepseek-chat");
   assert.equal(migrateClaudeModel(""), "");
   // Every migration target is either the default or an offered preset.

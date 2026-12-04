@@ -104,6 +104,12 @@ function createStub(): any {
       windowSection._messages.push({ kind: "error", text: String(text) });
     },
     showQuickPick: async () => undefined,
+    _webviewPanels: [] as any[],
+    createWebviewPanel: (viewType: string, title: string, showOptions: any, options: any) => {
+      const panel = { viewType, title, showOptions, options, webview: { html: "" } };
+      windowSection._webviewPanels.push(panel);
+      return panel;
+    },
   };
 
   const workspaceSection: any = {
@@ -165,6 +171,7 @@ function createStub(): any {
         public endCharacter: number
       ) {}
     },
+    ViewColumn: { Active: -1, Beside: -2, One: 1, Two: 2 },
     window: windowSection,
     workspace: workspaceSection,
     languages: languagesSection,

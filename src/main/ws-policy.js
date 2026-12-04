@@ -68,7 +68,31 @@ function isPlainObject(v) {
 }
 const optString = (v) => v == null || typeof v === "string";
 const optObject = (v) => v == null || isPlainObject(v);
-const chatSendShape = (m) => typeof m.text === "string" && optObject(m.context);
+const optFiniteNumber = (v) => v == null || Number.isFinite(v);
+
+// The editor snapshot (context-capture.ts EditorContext). Its file name is
+// split and its selection quoted into prompts, so those fields must be
+// strings: a number there would throw inside the turn launch and leave the
+// VS Code session stuck mid-turn.
+function isEditorContext(v) {
+  if (v == null) return true;
+  if (!isPlainObject(v)) return false;
+  if (!optString(v.activeFile) || !optString(v.activeFileLanguage)) return false;
+  const sel = v.selection;
+  if (sel == null) return true;
+  return isPlainObject(sel) && optString(sel.text) && optFiniteNumber(sel.startLine) && optFiniteNumber(sel.endLine);
+}
+
+// DiagnosticsSnapshot: counts are compared as numbers and `details` is
+// filtered into a silent proactive prompt.
+function isDiagnosticsSnapshot(v) {
+  if (v == null) return true;
+  if (!isPlainObject(v)) return false;
+  if (![v.errors, v.warnings, v.totalFilesWithProblems].every(optFiniteNumber)) return false;
+  return v.details == null || (Array.isArray(v.details) && v.details.every(isPlainObject));
+}
+
+const chatSendShape = (m) => typeof m.text === "string" && isEditorContext(m.context);
 
 // Field shapes the handlers rely on. A message whose fields fail these checks
 // is dropped and its socket closed: anything from a webview is untrusted and
@@ -83,8 +107,8 @@ const MESSAGE_SHAPES = {
     (m.workspaceFolders == null ||
       (Array.isArray(m.workspaceFolders) && m.workspaceFolders.every((f) => typeof f === "string"))) &&
     optString(m.primaryWorkspace),
-  "vscode:context": (m) => optObject(m.context),
-  "vscode:diagnostics": (m) => m.diagnostics == null || typeof m.diagnostics === "object",
+  "vscode:context": (m) => isEditorContext(m.context),
+  "vscode:diagnostics": (m) => isDiagnosticsSnapshot(m.diagnostics),
   "vscode:activity": (m) => optObject(m.activity),
   "vscode:terminal-event": () => true, // normalizeTerminalEvent validates
   "settings:set": (m) => isPlainObject(m.patch),

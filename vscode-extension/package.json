@@ -232,7 +232,7 @@
     "test:integration": "tsc -p ./ && node ./out/src/test/runTest.js"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

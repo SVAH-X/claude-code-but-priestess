@@ -1,5 +1,6 @@
+// Sandboxed preload: `require` loads only "electron" here (Electron 45 also
+// dropped the events/timers/url shims), so stick to Web APIs.
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
-const { pathToFileURL } = require("node:url");
 
 function onChannel(channel) {
   return (callback) => {
@@ -66,14 +67,6 @@ contextBridge.exposeInMainWorld("chatApi", {
   getPathForFile: (file) => {
     try {
       return webUtils.getPathForFile(file);
-    } catch {
-      return "";
-    }
-  },
-  // file:// URL for showing a local attachment thumbnail in the user's bubble.
-  fileUrl: (p) => {
-    try {
-      return pathToFileURL(p).href;
     } catch {
       return "";
     }

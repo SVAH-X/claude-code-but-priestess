@@ -209,7 +209,12 @@ let outfitLoadToken = 0;
 
 async function applyOutfit(payload) {
   const outfit = outfitFrom(payload);
-  if (outfit === loadedOutfit) return;
+  if (outfit === loadedOutfit) {
+    // Switching back while another outfit is still loading: cancel that load,
+    // or it would land after this switch and win.
+    outfitLoadToken += 1;
+    return;
+  }
   const token = ++outfitLoadToken;
   const next = await loadFrames(outfit);
   if (token !== outfitLoadToken) return;
@@ -223,7 +228,12 @@ function draw(now = performance.now()) {
   const frame = catMode
     ? catFrames[catMood] || catFrames.normal
     : (carried ? frames.angry : frames[expression]) || frames.idle;
-  if (!frame) return;
+  // Frames still loading (cat mode switched on before its sprites arrived, an
+  // outfit swap): skip this frame but keep the loop alive.
+  if (!frame) {
+    requestAnimationFrame(draw);
+    return;
+  }
   const dt = Math.min(0.066, (now - lastTick) / 1000);
   lastTick = now;
   bobPhase += dt * 0.1 * Math.PI * 2;

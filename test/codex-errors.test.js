@@ -6,7 +6,8 @@ const {
   codexEventErrorText,
   isCodexModelMetadataWarning,
   isCodexModelUnavailableError,
-  isCodexReasoningEffortUnavailableError
+  isCodexReasoningEffortUnavailableError,
+  isLostSessionError
 } = require("../src/main/codex-errors");
 
 test("nested Codex turn.failed events expose model rejections", () => {
@@ -77,4 +78,20 @@ test("unrecognized Codex errors remain unclassified", () => {
 
   assert.match(message, /transport closed/i);
   assert.equal(classifyCodexRejection(message), "");
+});
+
+test("lost-session errors from Claude and Codex are recognised; unrelated errors are not", () => {
+  for (const text of [
+    "No conversation found with session ID: 0a1b",
+    "Error: No saved session found with ID 019a-thread",
+    "error: no rollout found for thread id 019a",
+    "thread 019a not found",
+    "Session abc not found",
+    "invalid session id"
+  ]) {
+    assert.equal(isLostSessionError(text), true, text);
+  }
+  for (const text of ["", null, undefined, "rate limit exceeded", "model not found: gpt-9", "unsupported value for model_reasoning_effort"]) {
+    assert.equal(isLostSessionError(text), false, String(text));
+  }
 });

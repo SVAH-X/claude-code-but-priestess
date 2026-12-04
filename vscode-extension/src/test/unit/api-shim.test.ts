@@ -104,6 +104,31 @@ describe("api-shim behaviour", () => {
     assert.strictEqual((await p).ok, true);
   });
 
+  it("a history snapshot taken mid-turn replays the running status before it renders", async () => {
+    const h = runShim();
+    const order: string[] = [];
+    h.window.chatApi.onStatus((m: any) => order.push(`status:${m.status}`));
+    const p = h.window.chatApi.getHistory().then((history: any[]) => { order.push(`history:${history.length}`); });
+    h.deliver({ type: "chat:get-history:result", reqId: h.posted[0].reqId, history: [{ id: "a" }], busy: true }, h.window.parent);
+    await p;
+    assert.deepStrictEqual(order, ["status:running", "history:1"]);
+
+    // An idle bridge announces nothing.
+    const q = h.window.chatApi.getHistory();
+    h.deliver({ type: "chat:get-history:result", reqId: h.posted[1].reqId, history: [], busy: false }, h.window.parent);
+    await q;
+    assert.deepStrictEqual(order, ["status:running", "history:1"]);
+  });
+
+  it("a send the bridge could not deliver reports why, not undefined", async () => {
+    const h = runShim();
+    const p = h.window.chatApi.send("hi");
+    h.deliver({ type: "chat:send:result", reqId: h.posted[0].reqId, ok: false, error: "Not connected" }, h.window.parent);
+    const r = await p;
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.reason, "Not connected");
+  });
+
   it("undoes an automatic preview open through the close button", async () => {
     const h = runShim();
     await h.window.previewApi.open({ width: 200 });

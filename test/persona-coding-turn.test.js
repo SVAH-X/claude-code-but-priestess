@@ -10,8 +10,8 @@ const path = require("node:path");
 //     and popover advisor/agent turns the Doctor sent himself. Companion popover
 //     chat and silent turns (proactive / maintenance) keep the always-on persona
 //     prompt flat;
-//   - the write-only per-workspace project notes are gone: no prompt section,
-//     no userData/project-notes files.
+//   - per-workspace project notes (userData/project-notes) are appended after
+//     VS Code turns and read back into VS Code coding turns only.
 //
 // electron is a devDependency and absent on CI (npm install --omit=dev), so it
 // is intercepted via Module._load. src/main modules are purged from the require

@@ -25,7 +25,8 @@ const { cleanDirectiveText, consumeDirectiveChunk } = require("./directive-strea
 const {
   classifyCodexRejection,
   codexEventErrorText,
-  isCodexModelMetadataWarning
+  isCodexModelMetadataWarning,
+  isLostSessionError
 } = require("./codex-errors");
 
 // ---------------------------------------------------------------------------
@@ -253,14 +254,18 @@ function finalizeAssistant() {
       ts: Date.now(),
       provider: currentProvider || "unknown",
     });
-    // Project notes: what this workspace's conversations were about.
+    // Project notes: what this workspace's conversations were about. ws-server
+    // is required lazily (it requires this module); a bare `wsServer` here was
+    // a ReferenceError the catch swallowed, so no note was ever written.
     try {
-      const ws = wsServer.getVscodeWorkspace();
+      const ws = require("./ws-server").getVscodeWorkspace();
       if (ws) {
         const userEntry = [...history].reverse().find((item) => item.role === "user");
         persona.appendProjectNote(ws, userEntry?.text || "", clean);
       }
-    } catch (_) { /* best effort */ }
+    } catch (error) {
+      console.warn("vscode-chat: could not append the project note", error);
+    }
   }
 
   pendingAssistantText = "";
@@ -289,6 +294,7 @@ function latestMatchingUser(text) {
 function drainOutboundQueue() {
   while (outboundQueue.length > 0) {
     const next = outboundQueue.shift();
+    emit({ kind: "queue", length: outboundQueue.length });
     if (!next?.text) continue;
     // This is a distinct user turn, not the internal retry of the previous
     // one, so it gets its own single stale-session recovery attempt.
@@ -549,8 +555,29 @@ function buildContextAugmentedMessage(userText, context) {
 // Turn management
 // ---------------------------------------------------------------------------
 
-function dispatchSend(trimmed, context, { userAlreadyShown = false } = {}) {
+function dispatchSend(trimmed, context, options = {}) {
   if (currentProcess) return; // re-entry guard — don't touch midTurn, it belongs to the running turn
+  try {
+    launchTurn(trimmed, context, options);
+  } catch (error) {
+    // A throw before the CLI started (an unreadable context field, a prompt
+    // builder bug) would otherwise leave midTurn set, and every later message
+    // would queue behind a turn that never runs. Once a process exists its
+    // close handler owns the cleanup.
+    console.warn("vscode-chat: could not start the turn", error);
+    if (currentProcess) return;
+    midTurn = false;
+    currentProvider = null;
+    if (currentAssistantId) discardAssistant();
+    pushSystem("这一轮没能启动，请再发一次。");
+    emit({ kind: "status", status: "idle", error: "launch-failed" });
+    // Messages queued behind this turn go next, as after any failed turn; a
+    // webview still counting them would otherwise stay "running" forever.
+    drainOutboundQueue();
+  }
+}
+
+function launchTurn(trimmed, context, { userAlreadyShown = false } = {}) {
   midTurn = true;
   const provider = chat.getProviderAvailability().activeProvider || "claude";
   currentProvider = provider;
@@ -560,14 +587,15 @@ function dispatchSend(trimmed, context, { userAlreadyShown = false } = {}) {
   if (provider === "priestess") {
     const errMsg = "内置普瑞赛斯后端不支持终端工具，Vibe Coding 暂只支持 Claude Code / Codex。";
     history.push({ id: nextId(), role: "system", text: errMsg, ts: Date.now() });
-    emit({ kind: "status", status: "idle", error: errMsg });
-    emit({ kind: "history", history: history.slice() });
     midTurn = false;
-    // Clear queued messages — they can't be processed on this backend.
+    // Clear queued messages — they can't be processed on this backend. Before
+    // the idle status: a webview still counting queued messages ignores it.
     if (outboundQueue.length > 0) {
       outboundQueue.length = 0;
       emit({ kind: "queue", length: 0 });
     }
+    emit({ kind: "status", status: "idle", error: errMsg });
+    emit({ kind: "history", history: history.slice() });
     return;
   }
 
@@ -703,11 +731,12 @@ function dispatchSend(trimmed, context, { userAlreadyShown = false } = {}) {
     chat.cleanupInvocation(invocation);
 
     // Self-heal: drop stale session on "not found" errors and retry once.
-    // Covers Claude ("No conversation found"), Codex ("no rollout found",
-    // "thread ... not found"), and provider-level structured error text
+    // Covers Claude ("No conversation found"), Codex ("No saved session
+    // found", "no rollout found", "thread ... not found"), and provider-level
+    // structured error text
     // captured during streaming. errorText also feeds the Codex fallbacks below.
     const errorText = `${stderr}\n${providerErrorText}`;
-    const sessionLost = /no conversation found|no rollout found|(?:session|thread|conversation|rollout).*not found|invalid.*(?:session|thread|conversation)/i.test(errorText);
+    const sessionLost = isLostSessionError(errorText);
     if (sessionLost && !staleRetryInFlight) {
       staleRetryInFlight = true;
       vscodeSessionIds[provider] = null;
@@ -808,6 +837,9 @@ function send(text, context) {
   if (trimmed.length > 100_000) return { ok: false, reason: "too-long" };
   if (midTurn) {
     outboundQueue.push({ text: trimmed, context: context || null });
+    // The webview keeps its running state across a queued turn (and shows
+    // the count) only if it hears about the queue.
+    emit({ kind: "queue", length: outboundQueue.length });
     return { ok: true, queued: true, queueLength: outboundQueue.length };
   }
   staleRetryInFlight = false; // new user message — clear self-heal guard
@@ -837,12 +869,16 @@ function cancel({ sync = false } = {}) {
     currentInvocation = null;
     killProcessTree(proc, { sync });
   }
+  const hadQueue = outboundQueue.length > 0;
   outboundQueue.length = 0;
   midTurn = false;
   if (currentAssistantId) {
     if (pendingAssistantText) finalizeAssistant();
     else discardAssistant();
   }
+  // Before the idle below: a webview that still counts queued messages
+  // ignores "idle" and would stay in its running state.
+  if (hadQueue) emit({ kind: "queue", length: 0 });
   if (!wasBusy) return;
   emit({ kind: "tool", active: false });
   emit({ kind: "status", status: "idle", cancelled: true });
@@ -997,7 +1033,7 @@ async function complete(prefix, file, language, filePath) {
       "",
       "--strict-mcp-config",
       "--permission-mode",
-      "default",
+      info.permissionMode === "manual" ? "manual" : "default",
       // One-shot request: do not leave a saved session on disk per pause.
       "--no-session-persistence"
     ];

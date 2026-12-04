@@ -113,3 +113,40 @@ test("bridge messages must be objects with the field shapes the handlers rely on
     assert.equal(typeof describeBadMessage(msg, true), "string", JSON.stringify(msg));
   }
 });
+
+test("editor context and diagnostics fields the prompts read must have their declared types", () => {
+  // What context-capture.ts actually sends passes.
+  const context = {
+    activeFile: "/w/src/a.ts", activeFileLanguage: "typescript", cursorLine: 3, cursorColumn: 1,
+    selection: { text: "const a = 1;", startLine: 3, endLine: 3 }
+  };
+  const diagnostics = {
+    errors: 1, warnings: 0, infos: 0, hints: 0, totalFilesWithProblems: 1,
+    details: [{ file: "/w/src/a.ts", severity: "error", message: "x", line: 3, source: "ts" }]
+  };
+  for (const msg of [
+    { type: "vscode:context", context },
+    { type: "vscode:context", context: { activeFile: null, activeFileLanguage: null, cursorLine: 0, cursorColumn: 0, selection: null } },
+    { type: "vscode:diagnostics", diagnostics },
+    { type: "vscode:diagnostics", diagnostics: null },
+    { type: "chat:send", text: "hi", context },
+    { type: "vscode:selection-to-chat", text: "hi", context }
+  ]) {
+    assert.equal(describeBadMessage(msg, true), null, JSON.stringify(msg));
+  }
+  // A file name that is not a string would throw where it is split, a
+  // non-array details where it is filtered: both used to wedge a turn.
+  for (const msg of [
+    { type: "vscode:context", context: { activeFile: 42 } },
+    { type: "vscode:context", context: { activeFile: "/a", selection: "x" } },
+    { type: "vscode:context", context: { activeFile: "/a", selection: { text: 1 } } },
+    { type: "chat:send", text: "hi", context: { activeFile: ["/a"] } },
+    { type: "vscode:selection-to-chat", text: "hi", context: { activeFile: "/a", selection: { text: "x", startLine: "1" } } },
+    { type: "vscode:diagnostics", diagnostics: [] },
+    { type: "vscode:diagnostics", diagnostics: { errors: "3", details: [] } },
+    { type: "vscode:diagnostics", diagnostics: { errors: 1, details: "x" } },
+    { type: "vscode:diagnostics", diagnostics: { errors: 1, details: [null] } }
+  ]) {
+    assert.equal(typeof describeBadMessage(msg, true), "string", JSON.stringify(msg));
+  }
+});
