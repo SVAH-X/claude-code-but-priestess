@@ -176,17 +176,8 @@ export class WsClient extends EventEmitter {
 
       this.ws.on("open", () => {
         this.ws.send(JSON.stringify({ type: "auth", token: authToken }));
-        const now = Date.now();
-        for (const msg of this.bufferedMessages) {
-          // Drop requests whose timeout already fired while we were
-          // disconnected - replaying them would execute a turn the caller
-          // already gave up on.
-          if (msg.expiresAt && msg.expiresAt < now) continue;
-          this.ws.send(msg.raw);
-        }
-        // Flushed once: a message kept here would be sent again on every
-        // later reconnect (a buffered chat:send would start a second turn).
-        this.bufferedMessages = [];
+        // The server reads frames in order, so these land after the auth frame.
+        this.flushBuffered();
       });
 
       this.ws.on("message", (data: Buffer) => {
@@ -215,6 +206,21 @@ export class WsClient extends EventEmitter {
     }
   }
 
+  private flushBuffered() {
+    if (!this.ws || this.ws.readyState !== 1) return;
+    const now = Date.now();
+    for (const msg of this.bufferedMessages) {
+      // Drop requests whose timeout already fired while we were
+      // disconnected - replaying them would execute a turn the caller
+      // already gave up on.
+      if (msg.expiresAt && msg.expiresAt < now) continue;
+      this.ws.send(msg.raw);
+    }
+    // Flushed once: a message kept here would be sent again on every
+    // later reconnect (a buffered chat:send would start a second turn).
+    this.bufferedMessages = [];
+  }
+
   private handleMessage(raw: string) {
     let msg: any;
     try {
@@ -226,6 +232,10 @@ export class WsClient extends EventEmitter {
     if (msg.type === "auth:ok") {
       this.authenticated = true;
       this.connected = true;
+      // Anything sent between "open" and now was buffered (not yet
+      // authenticated) after the open-time flush: send it now instead of
+      // leaving it for a reconnect that may never come.
+      this.flushBuffered();
       this.reconnectDelay = RECONNECT_BASE_MS;
       this.updateStatusBar("connected");
       this.emit("connected");

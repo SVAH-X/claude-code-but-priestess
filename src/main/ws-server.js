@@ -253,8 +253,12 @@ function handleInbound(ws, raw) {
       vscodeChat.clear();
       if (reqId) sendTo(ws, { type: "chat:clear:result", reqId, ok: true });
       break;
+    // `busy` lets a view opened mid-turn (a selection command sends first,
+    // then reveals the sidebar) show the running state it never saw announced.
     case "chat:get-history":
-      if (reqId) sendTo(ws, { type: "chat:get-history:result", reqId, history: vscodeChat.getHistory() });
+      if (reqId) {
+        sendTo(ws, { type: "chat:get-history:result", reqId, history: vscodeChat.getHistory(), busy: vscodeChat.isBusy() });
+      }
       break;
     // Read-only snapshot of the shared VS Code conversation. A window uses it
     // to decide whether offering "restore / start fresh" is safe: never while
@@ -383,6 +387,9 @@ function start(callbacks) {
         break;
       case "mood":
         broadcast({ type: "chat:mood", mood: event.mood });
+        break;
+      case "queue":
+        broadcast({ type: "chat:queue", length: event.length });
         break;
     }
   });

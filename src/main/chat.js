@@ -21,7 +21,12 @@ const {
   silentTurnVibeMode,
   silentTurnWantsScreenshot
 } = require("./chat-runtime");
-const { parseClaudeEffortLevels, claudeHelpSupportsTools, claudeModeToolArgs } = require("./claude-capabilities");
+const {
+  parseClaudeEffortLevels,
+  claudeHelpSupportsTools,
+  claudeHelpPermissionMode,
+  claudeModeToolArgs
+} = require("./claude-capabilities");
 const {
   compatibleReasoningEffort,
   findCatalogModel,
@@ -35,7 +40,8 @@ const { claudeReadDenyRules, matchBlacklist, matchClaudeReadDeny, parseBlacklist
 const {
   classifyCodexRejection,
   codexEventErrorText,
-  isCodexModelMetadataWarning
+  isCodexModelMetadataWarning,
+  isLostSessionError
 } = require("./codex-errors");
 
 const PROVIDERS = Object.freeze({
@@ -64,8 +70,22 @@ const history = []; // { id, role: 'user' | 'assistant' | 'system' | 'tool', tex
 let currentProcess = null;
 let pendingAssistantId = null;
 let pendingAssistantText = "";
+// Codex (`codex exec --json`) reports each agent message as an item of its
+// own — often a short preamble, then tool calls, then the answer — and a
+// re-report of one item carries that item's whole text so far. itemId ->
+// raw text already streamed into the current bubble.
+let codexItemTexts = new Map();
+// Delta text streamed since the last Codex message item: such an item is the
+// completion of that streamed text, not a new message.
+let codexDeltaSinceItem = false;
 let quitPending = false;
 let cancelRequested = false;
+// Stop pressed while a turn was still launching (screenshot, attachments):
+// no process to kill yet, so launchProviderTurn checks this before spawning.
+let launchCancelRequested = false;
+// The silent kind of the turn being launched, read if the launch is aborted:
+// clear()/New Conversation reset silentTurnKind while a launch may be pending.
+let launchingSilentKind = null;
 // Bumped on every launch. Each turn's stream/close/error callbacks capture the
 // value at launch and bail out when it no longer matches, so a cancelled or
 // dying turn (its process may linger after Stop) can never finish, pollute or
@@ -104,6 +124,8 @@ let resumeRetryInFlight = false;
 // (api_error_status 404). When that happens we drop the selected model back to
 // the CLI default and retry once. `claudeModelFallbackInFlight` guards the loop.
 let claudeModelInvalid = false;
+// Text of an error `result` held back for the close handler (see above).
+let claudeErrorResultText = "";
 let claudeModelFallbackInFlight = false;
 let codexModelFallbackInFlight = false;
 let codexReasoningFallbackInFlight = false;
@@ -125,7 +147,7 @@ let codexModelCatalogCache = {
 let lastInvalidCodexModelNotice = "";
 let lastInvalidCodexReasoningNotice = "";
 let lastInvalidClaudeReasoningNotice = "";
-let claudeHelpProbeCache = { command: null, version: "", levels: null, toolsFlag: true };
+let claudeHelpProbeCache = { command: null, version: "", levels: null, toolsFlag: true, permissionMode: "default" };
 const codexSessionFileCache = new Map();
 
 // Hidden directive tags — she begins each reply with [[mood:X]] and may emit
@@ -690,8 +712,9 @@ function probeExecutable(candidate) {
   }
 }
 
-// Reads `claude --help` once per CLI: the effort levels it exposes and whether
-// it has the --tools allowlist (see claudeModeToolArgs). `levels` is a
+// Reads `claude --help` once per CLI: the effort levels it exposes, whether
+// it has the --tools allowlist and its name for the ask-first permission mode
+// (see claudeModeToolArgs). `levels` is a
 // definite answer when it is an array (an empty one means an older CLI
 // without `--effort`) and is then cached per command + version. null means
 // the probe itself failed — it timed out or could not run — so the CLI's
@@ -709,6 +732,7 @@ function probeClaudeHelp(command, version) {
   }
   let levels = null;
   let toolsFlag = true;
+  let permissionMode = "default";
   try {
     const result = spawnCliSync(command, ["--help"], {
       encoding: "utf8",
@@ -720,11 +744,12 @@ function probeClaudeHelp(command, version) {
       const help = `${result.stdout || ""}\n${result.stderr || ""}`;
       levels = parseClaudeEffortLevels(help);
       toolsFlag = claudeHelpSupportsTools(help);
+      permissionMode = claudeHelpPermissionMode(help);
     }
   } catch {
     levels = null;
   }
-  const probed = { command, version, levels, toolsFlag };
+  const probed = { command, version, levels, toolsFlag, permissionMode };
   if (Array.isArray(levels)) claudeHelpProbeCache = probed;
   return probed;
 }
@@ -751,7 +776,8 @@ function detectProvider(provider, previous = null) {
           command: candidate,
           version: probe.version,
           effortLevels: help ? help.levels : [],
-          toolsFlag: help ? help.toolsFlag : true
+          toolsFlag: help ? help.toolsFlag : true,
+          permissionMode: help ? help.permissionMode : "default"
         };
       }
     } catch {
@@ -1159,6 +1185,7 @@ function drainOutboundQueue() {
   const result = dispatchSend(next.text, {
     userAlreadyShown: true,
     chained: true,
+    freshUserTurn: true,
     attachments: next.attachments || []
   });
   if (result?.ok) {
@@ -1830,6 +1857,7 @@ function beginAssistant(provider = currentProvider || activeProvider()) {
   resetDirectiveParsing();
   claudeResultErrored = false;
   claudeModelInvalid = false;
+  claudeErrorResultText = "";
   codexErrorText = "";
   codexErrorSurfaced = false;
   turnSawToolUse = false;
@@ -1837,6 +1865,8 @@ function beginAssistant(provider = currentProvider || activeProvider()) {
   unparsedLinesThisTurn = 0;
   pendingAssistantId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   pendingAssistantText = "";
+  codexItemTexts = new Map();
+  codexDeltaSinceItem = false;
   // Silent self-turns stay invisible — no bubble unless finishSilentTurn
   // decides she actually has something to say.
   if (silentTurnKind) return;
@@ -2140,6 +2170,30 @@ function appendReconciledAssistantText(text) {
   }
 }
 
+// One Codex message item. A new item after earlier text is the next message
+// of the turn and becomes its own paragraph; appendReconciledAssistantText
+// alone dropped it, since it does not extend the text before it (so the
+// answer after a tool call vanished and the turn looked unanswered).
+function appendCodexItemText(itemId, text) {
+  if (!text) return;
+  if (!pendingAssistantId) beginAssistant();
+  const previous = codexItemTexts.get(itemId);
+  if (previous === undefined) {
+    codexItemTexts.set(itemId, text);
+    if (codexDeltaSinceItem) {
+      codexDeltaSinceItem = false;
+      appendReconciledAssistantText(text);
+      return;
+    }
+    appendAssistant(pendingAssistantText ? `\n\n${text}` : text);
+    return;
+  }
+  if (text.length > previous.length && text.startsWith(previous)) {
+    codexItemTexts.set(itemId, text);
+    appendAssistant(text.slice(previous.length));
+  }
+}
+
 function rememberProviderSession(provider, value) {
   if (typeof value === "string" && value.length > 0) {
     sessionIds[normalizeProvider(provider)] = value;
@@ -2223,6 +2277,16 @@ function handleClaudeStreamEvent(event) {
     // assistant event above was missed.
     if (event.is_error && event.api_error_status === 404) {
       claudeModelInvalid = true;
+    }
+    // A turn the close handler may replay (dead --resume session, unavailable
+    // --model) stays open: the close handler retries it or reports the error.
+    // Finalizing here showed the CLI's error text as her reply (and archived
+    // it), and on a silent self-turn it ended the turn early, so the replay
+    // ran as a visible one.
+    if (event.is_error && (claudeResultErrored || claudeModelInvalid)) {
+      claudeErrorResultText = finalText || "";
+      emitTool(false);
+      return;
     }
     const wasSilentTurn = Boolean(silentTurnKind);
     emitTool(false);
@@ -2308,7 +2372,9 @@ function handleCodexStreamEvent(event) {
     const rejection = classifyCodexRejection(errorText);
     if (isCodexModelMetadataWarning(errorText) && !rejection) return;
     rememberCodexError(errorText);
-    if (!rejection) {
+    // A lost resume session is the close handler's to handle (it replays the
+    // turn in a fresh session, or reports the failure if that is not possible).
+    if (!rejection && !isLostSessionError(errorText)) {
       pushSystem(`Codex reported an error: ${String(errorText).slice(0, 400)}`);
       codexErrorSurfaced = true;
     }
@@ -2352,6 +2418,7 @@ function handleCodexStreamEvent(event) {
     "";
 
   if (deltaText && (type.includes("delta") || type.includes("chunk"))) {
+    codexDeltaSinceItem = true;
     appendAssistant(deltaText);
     return;
   }
@@ -2369,7 +2436,8 @@ function handleCodexStreamEvent(event) {
     text &&
     (isAssistantMessage || type === "result")
   ) {
-    appendReconciledAssistantText(text);
+    if (isAssistantMessage && item?.id != null) appendCodexItemText(String(item.id), text);
+    else appendReconciledAssistantText(text);
   }
 
   if (isCodexCompletionType(type)) {
@@ -2603,9 +2671,11 @@ function buildClaudeInvocation(trimmed, vibeCodingMode, screenshotPath, sharedTr
     // (Read/Grep/Glob); maintenance: file r/w, no Bash or network. The CLI
     // enforces each (see claudeModeToolArgs): the Doctor's settings.json
     // defaultMode and allow rules cannot widen a non-agent turn.
+    const claudeInfo = ensureProviderAvailability()[PROVIDERS.CLAUDE];
     args.push(...claudeModeToolArgs(mode, {
       needsRead: images.length > 0 || Boolean(screenshotPath),
-      toolsFlag: ensureProviderAvailability()[PROVIDERS.CLAUDE]?.toolsFlag !== false
+      toolsFlag: claudeInfo?.toolsFlag !== false,
+      permissionMode: claudeInfo?.permissionMode
     }));
   }
   const readDeny = claudeReadDenyArgs(mode, promptFile);
@@ -2753,7 +2823,7 @@ function send(text, attachments) {
 
 function dispatchSend(
   trimmed,
-  { userAlreadyShown = false, chained = false, forceScreenshot = false, silentUser = false, vibeCodingMode: vibeCodingModeOverride = null, attachments = [], resolvedAttachments = null } = {}
+  { userAlreadyShown = false, chained = false, freshUserTurn = false, forceScreenshot = false, silentUser = false, vibeCodingMode: vibeCodingModeOverride = null, attachments = [], resolvedAttachments = null } = {}
 ) {
   if (currentProcess || turnLaunching) return { ok: false, reason: "busy" };
   if (quitPending) return { ok: false, reason: "quitting" };
@@ -2783,8 +2853,9 @@ function dispatchSend(
           claudeAttachmentGuard(provider, vibeCodingModeOverride || String(settings.get("vibeCodingMode") || "companion"))
         );
 
-  // A genuine new user turn — reset the Codex auto-continue guard.
-  if (!chained) {
+  // A genuine new user turn — reset the Codex auto-continue guard. A queued
+  // message is drained as a chained send but is still the Doctor's own turn.
+  if (!chained || freshUserTurn) {
     codexAutoContinued = false;
     codexContinuationPending = false;
     codexModelFallbackInFlight = false;
@@ -2812,6 +2883,11 @@ function dispatchSend(
           // replaying transcript data there would duplicate the turn again.
           skip: Boolean(silentUser && chained && sessionPlan.resumeSessionId)
         });
+  // The turn starts now, not when its CLI spawns: a stopped turn's process
+  // that only closes after this point is no longer live, so it can't finish
+  // (or report idle for) the turn being launched.
+  beginTurnToken();
+  launchCancelRequested = false;
   beginAssistant(provider);
   turnStartedAt = Date.now();
   currentProvider = provider;
@@ -2840,6 +2916,7 @@ function dispatchSend(
   }
 
   turnLaunching = true;
+  launchingSilentKind = silentTurnKind;
 
   setImmediate(() => {
     if (currentProcess) {
@@ -2901,6 +2978,57 @@ function buildPriestessMessages() {
   // above keeps working on plain-string content.
   applyAttachmentsToPriestessMessages(result);
   return result;
+}
+
+// Stop arrived before the turn had a process to kill: end it here, before
+// anything is spawned or sent. Returns whether the launch was abandoned.
+function abortCancelledLaunch() {
+  if (!launchCancelRequested) return false;
+  launchCancelRequested = false;
+  turnLaunching = false;
+  const silent = Boolean(launchingSilentKind || silentTurnKind);
+  launchingSilentKind = null;
+  silentTurnKind = null;
+  // The turn ends here, like a finished one: the next one gets its own
+  // self-heal and fallback attempts.
+  resumeRetryInFlight = false;
+  claudeModelFallbackInFlight = false;
+  codexModelFallbackInFlight = false;
+  codexReasoningFallbackInFlight = false;
+  if (pendingAssistantId) finalizeAssistant("", { hadError: true });
+  currentProvider = null;
+  finishTurn({ cancelled: true, silent: silent || undefined });
+  return true;
+}
+
+// Replays the turn that just ended (dead session, rejected model or effort),
+// one tick later so the close handler unwinds first. Until then turnLaunching
+// holds the slot: a send() in the gap queues instead of starting a turn that
+// would inherit the replay's silentTurnKind (and have its reply discarded), and
+// a Stop in the gap cancels the replay. A replay that cannot start (CLI gone,
+// app quitting) still ends the turn, so the UI is not left "running".
+function replayTurnSoon(trimmed, kind, attachments) {
+  silentTurnKind = kind;
+  turnLaunching = true;
+  launchingSilentKind = kind;
+  launchCancelRequested = false;
+  setImmediate(() => {
+    if (abortCancelledLaunch()) return;
+    turnLaunching = false;
+    const result = dispatchSend(trimmed, {
+      userAlreadyShown: true,
+      chained: true,
+      silentUser: Boolean(kind),
+      resolvedAttachments: attachments
+    });
+    if (result?.ok) return;
+    silentTurnKind = null;
+    resumeRetryInFlight = false;
+    claudeModelFallbackInFlight = false;
+    codexModelFallbackInFlight = false;
+    codexReasoningFallbackInFlight = false;
+    finishTurn({ error: result?.reason || "retry-failed", silent: Boolean(kind) || undefined });
+  });
 }
 
 // Built-in backend turn: stream straight from the configured OpenAI-compatible
@@ -2992,12 +3120,17 @@ async function launchProviderTurn({
     return;
   }
 
+  if (abortCancelledLaunch()) return;
+
   if (provider === PROVIDERS.PRIESTESS) {
     launchPriestessTurn(trimmed);
     return;
   }
 
-  const silentTurn = Boolean(silentTurnKind);
+  // The kind as launched: a replay below must stay that kind even though the
+  // turn may already have finished its silent bookkeeping.
+  const launchSilentKind = silentTurnKind;
+  const silentTurn = Boolean(launchSilentKind);
   const proactiveCheck = silentTurnKind === "proactive";
   const isAgent = vibeCodingMode === "agent";
   // When the Doctor attached files this turn, he's pointing her at THOSE — skip
@@ -3022,6 +3155,7 @@ async function launchProviderTurn({
     finishTurn({ silent: true });
     return;
   }
+  if (abortCancelledLaunch()) return;
   currentTurnHadScreenshot = provider === PROVIDERS.CODEX && Boolean(screenshotPath);
   const invocation = buildProviderInvocation(
     provider,
@@ -3036,6 +3170,11 @@ async function launchProviderTurn({
   // with an empty error, the session id is probably stale and we self-heal.
   const launchedWithClaudeSession =
     provider === PROVIDERS.CLAUDE && invocation.resumed;
+  // Same for Codex, whose saved rollout can vanish (deleted, archived, or a
+  // session id from another machine): `codex exec resume` then fails on every
+  // message until the Doctor starts a new conversation by hand.
+  const launchedWithCodexSession =
+    provider === PROVIDERS.CODEX && invocation.resumed;
   let proc;
   try {
     turnLaunching = false;
@@ -3170,19 +3309,36 @@ async function launchProviderTurn({
       sessionIds[PROVIDERS.CLAUDE] = null;
       resumeRetryInFlight = true;
       claudeResultErrored = false;
-      const retrySilentKind = silentTurnKind;
+      const retrySilentKind = launchSilentKind;
       const retryAttachments = pendingAttachments;
       if (pendingAssistantId) finalizeAssistant("", { suppressProactiveNotify: true });
       cleanupInvocation(invocation);
       currentProcess = null;
       currentProvider = null;
-      silentTurnKind = retrySilentKind;
-      setImmediate(() => dispatchSend(trimmed, {
-        userAlreadyShown: true,
-        chained: true,
-        silentUser: Boolean(retrySilentKind),
-        resolvedAttachments: retryAttachments
-      }));
+      replayTurnSoon(trimmed, retrySilentKind, retryAttachments);
+      return;
+    }
+
+    // The Codex counterpart: the resumed rollout is gone. Replay once in a
+    // fresh session (the shared transcript carries the conversation over).
+    const codexSessionLost =
+      launchedWithCodexSession &&
+      !cancelled &&
+      !resumeRetryInFlight &&
+      !pendingAssistantText.trim() &&
+      isLostSessionError(`${codexErrorText}\n${stderrText}`);
+    if (codexSessionLost) {
+      sessionIds[PROVIDERS.CODEX] = null;
+      resumeRetryInFlight = true;
+      const retrySilentKind = launchSilentKind;
+      const retryAttachments = pendingAttachments;
+      codexContinuationPending = false;
+      if (pendingAssistantId) finalizeAssistant("", { retrying: true });
+      cleanupInvocation(invocation);
+      currentProcess = null;
+      currentProvider = null;
+      codexErrorText = "";
+      replayTurnSoon(trimmed, retrySilentKind, retryAttachments);
       return;
     }
 
@@ -3199,20 +3355,14 @@ async function launchProviderTurn({
       settings.set({ claudeModel: "" });
       claudeModelFallbackInFlight = true;
       claudeModelInvalid = false;
-      const retrySilentKind = silentTurnKind;
+      const retrySilentKind = launchSilentKind;
       const retryAttachments = pendingAttachments;
       if (pendingAssistantId) finalizeAssistant("", { suppressProactiveNotify: true });
       pushSystem(`Claude 模型 \`${badClaudeModel}\` 当前账号不可用，已切回默认并重试。`);
       cleanupInvocation(invocation);
       currentProcess = null;
       currentProvider = null;
-      silentTurnKind = retrySilentKind;
-      setImmediate(() => dispatchSend(trimmed, {
-        userAlreadyShown: true,
-        chained: true,
-        silentUser: Boolean(retrySilentKind),
-        resolvedAttachments: retryAttachments
-      }));
+      replayTurnSoon(trimmed, retrySilentKind, retryAttachments);
       return;
     }
 
@@ -3230,7 +3380,7 @@ async function launchProviderTurn({
       settings.set({ codexReasoningEffort: "" });
       sessionIds[PROVIDERS.CODEX] = null;
       codexReasoningFallbackInFlight = true;
-      const retrySilentKind = silentTurnKind;
+      const retrySilentKind = launchSilentKind;
       // Read now, not inside the callback: pendingAttachments is module state
       // that the next turn overwrites, so a deferred read can replay the wrong
       // images — or none.
@@ -3243,13 +3393,7 @@ async function launchProviderTurn({
       cleanupInvocation(invocation);
       currentProcess = null;
       currentProvider = null;
-      silentTurnKind = retrySilentKind;
-      setImmediate(() => dispatchSend(trimmed, {
-        userAlreadyShown: true,
-        chained: true,
-        silentUser: Boolean(retrySilentKind),
-        resolvedAttachments: retryAttachments
-      }));
+      replayTurnSoon(trimmed, retrySilentKind, retryAttachments);
       return;
     }
 
@@ -3266,7 +3410,7 @@ async function launchProviderTurn({
       settings.set({ codexModel: "" });
       sessionIds[PROVIDERS.CODEX] = null;
       codexModelFallbackInFlight = true;
-      const retrySilentKind = silentTurnKind;
+      const retrySilentKind = launchSilentKind;
       // Read now, not inside the callback: pendingAttachments is module state
       // that the next turn overwrites, so a deferred read can replay the wrong
       // images — or none.
@@ -3277,13 +3421,7 @@ async function launchProviderTurn({
       cleanupInvocation(invocation);
       currentProcess = null;
       currentProvider = null;
-      silentTurnKind = retrySilentKind;
-      setImmediate(() => dispatchSend(trimmed, {
-        userAlreadyShown: true,
-        chained: true,
-        silentUser: Boolean(retrySilentKind),
-        resolvedAttachments: retryAttachments
-      }));
+      replayTurnSoon(trimmed, retrySilentKind, retryAttachments);
       return;
     }
 
@@ -3308,9 +3446,15 @@ async function launchProviderTurn({
       return;
     }
 
-    if (code !== 0 && code !== null) {
+    // A turn the Doctor stopped is not an error: Stop ends the CLI with a
+    // non-zero code (143 after SIGTERM, 1 from taskkill on Windows).
+    if (cancelled) {
+      /* nothing to report */
+    } else if (code !== 0 && code !== null) {
       const stderrSummary =
-        (stderrText || (provider === PROVIDERS.CODEX && !codexErrorSurfaced ? codexErrorText : ""))
+        (stderrText ||
+          (provider === PROVIDERS.CODEX && !codexErrorSurfaced ? codexErrorText : "") ||
+          claudeErrorResultText)
           .slice(-400);
       pushSystem(
         `\`${providerLabel(provider)}\` exited with code ${code}.${stderrSummary ? "\n" + stderrSummary : ""}`
@@ -3321,6 +3465,8 @@ async function launchProviderTurn({
       pushSystem(
         "Claude 返回了一个空的错误回复。请再试一次，或确认 `claude` CLI 已登录且额度未用尽。"
       );
+    } else if (claudeErrorResultText) {
+      pushSystem(`Claude 报错：${claudeErrorResultText.slice(0, 400)}`);
     }
     const turnHadError = (code !== 0 && code !== null) || claudeResultErrored;
     if (pendingAssistantId) finalizeAssistant("", { hadError: turnHadError });
@@ -3328,6 +3474,7 @@ async function launchProviderTurn({
     currentProcess = null;
     currentProvider = null;
     claudeResultErrored = false;
+    claudeErrorResultText = "";
     resumeRetryInFlight = false;
     claudeModelFallbackInFlight = false;
     claudeModelInvalid = false;
@@ -3353,7 +3500,10 @@ function cancel({ sync = false } = {}) {
   codexReasoningFallbackInFlight = false;
   codexErrorText = "";
   codexErrorSurfaced = false;
-  if (!currentProcess) return;
+  if (!currentProcess) {
+    if (turnLaunching) launchCancelRequested = true;
+    return;
+  }
   cancelRequested = true;
   const proc = currentProcess;
   currentProcess = null; // unblock future sends immediately
@@ -3508,7 +3658,18 @@ function sendProactive(opts) {
     opts && (opts.diagnosticContext || opts.diagnosticImprovement || opts.terminalEvent || opts.activityContext)
   );
   proactiveWantsScreenshot = silentTurnWantsScreenshot("proactive", { waifuMode: settings.get("waifuMode") });
-  const prompt = buildVibeProactivePrompt(opts, { screenshot: proactiveWantsScreenshot });
+  let prompt;
+  try {
+    prompt = buildVibeProactivePrompt(opts, { screenshot: proactiveWantsScreenshot });
+  } catch (error) {
+    // Editor context comes from the VS Code bridge. A snapshot the builder
+    // can't read must not leave silentTurnKind set: the Doctor's next message
+    // would run as this silent turn and its reply would be discarded.
+    console.warn("chat: skipped a proactive check, unreadable editor context", error);
+    silentTurnKind = null;
+    proactiveEditorContext = false;
+    return { ok: false, reason: "bad-context" };
+  }
   const result = dispatchSend(prompt, { silentUser: true });
   if (!result?.ok) silentTurnKind = null;
   return result;
@@ -3574,11 +3735,11 @@ function buildDiagnosticProactivePrompt(diag, promptOpts) {
   let root = "";
   try { root = require("./ws-server").getVscodeWorkspace() || ""; } catch (_) { /* bridge not loaded */ }
   if (!root) root = resolveCwd();
-  const top5 = (diag.details || [])
+  const top5 = (Array.isArray(diag.details) ? diag.details : [])
     .filter((d) => d && (!patterns.length || !d.file || matchBlacklist(String(d.file), patterns, { root }) === null))
     .slice(0, 5);
   for (const d of top5) {
-    const file = (d.file || "").split(/[\\/]/).pop();
+    const file = String(d.file || "").split(/[\\/]/).pop();
     lines.push(`  - [${d.severity}] ${file}:${d.line}: ${d.message}`);
   }
   lines.push(

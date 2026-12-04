@@ -16,6 +16,7 @@ const SRC = path.join(__dirname, "..", "src", "main");
 const {
   CLAUDE_BUILTIN_TOOLS,
   claudeHelpSupportsTools,
+  claudeHelpPermissionMode,
   claudeModeToolArgs
 } = require(path.join(SRC, "claude-capabilities.js"));
 
@@ -25,7 +26,7 @@ function fakeClaudeScript() {
   return String.raw`const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args[0] === '--version') { process.stdout.write('9.9.9 (Claude Code)\n'); process.exit(0); }
-if (args[0] === '--help') { process.stdout.write(${JSON.stringify(FAKE_HELP)}); process.exit(0); }
+if (args[0] === '--help') { process.stdout.write(process.env.PRTS_FAKE_CLAUDE_HELP || ${JSON.stringify(FAKE_HELP)}); process.exit(0); }
 let input = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (c) => { input += c; });
@@ -58,7 +59,7 @@ function purgeMainModules() {
   }
 }
 
-function setup(t) {
+function setup(t, { help = "" } = {}) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "prts-perm-")));
   const home = path.join(tmp, "home");
   const userData = path.join(tmp, "userData");
@@ -73,7 +74,8 @@ function setup(t) {
     TMPDIR: scratchTmp,
     TEMP: scratchTmp,
     TMP: scratchTmp,
-    PRTS_FAKE_CLAUDE_LOG: path.join(tmp, "claude-calls.log")
+    PRTS_FAKE_CLAUDE_LOG: path.join(tmp, "claude-calls.log"),
+    PRTS_FAKE_CLAUDE_HELP: help
   };
   for (const [key, value] of Object.entries(env)) {
     savedEnv[key] = process.env[key];
@@ -165,11 +167,13 @@ test("claudeModeToolArgs: exact argv per mode", () => {
   // Every deny list keeps Bash and the write/network tools out of non-agent turns.
   for (const mode of ["companion", "advisor"]) {
     const denied = flagValue(claudeModeToolArgs(mode), "--disallowedTools").split(",");
-    for (const tool of ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]) {
+    for (const tool of ["Bash", "PowerShell", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]) {
       assert.ok(denied.includes(tool), `${mode} denies ${tool}`);
     }
   }
-  assert.ok(flagValue(claudeModeToolArgs("maintenance"), "--disallowedTools").split(",").includes("Bash"));
+  for (const tool of ["Bash", "PowerShell"]) {
+    assert.ok(flagValue(claudeModeToolArgs("maintenance"), "--disallowedTools").split(",").includes(tool));
+  }
 });
 
 test("claudeModeToolArgs: a CLI without --tools keeps the mode pinned by deny rules", () => {
@@ -180,6 +184,62 @@ test("claudeModeToolArgs: a CLI without --tools keeps the mode pinned by deny ru
   assert.equal(claudeHelpSupportsTools(FAKE_HELP), true);
   assert.equal(claudeHelpSupportsTools("Usage: claude [options]\n  --allowedTools <tools...>\n"), false);
   assert.equal(claudeHelpSupportsTools(""), false);
+});
+
+// Abridged from Claude Code 2.1.332's `claude --help`, which lists the
+// ask-first mode as "manual" and keeps "default" only as a hidden alias.
+const MANUAL_HELP = [
+  "Usage: claude [options] [command] [prompt]",
+  "  --permission-mode <mode>              Permission mode to use for the session",
+  "                                        (choices: \"acceptEdits\", \"auto\",",
+  "                                        \"bypassPermissions\", \"manual\",",
+  "                                        \"dontAsk\", \"plan\")",
+  "  --permission-prompts <target>         Who answers permission prompts with",
+  "                                        (choices: \"host\", \"none\", default:",
+  "                                        \"host\")",
+  "  --tools <tools...>                    Built-in tools to make available: \"\" for",
+  "                                        none, \"default\" for the default set, or",
+  ""
+].join("\n");
+
+const DEFAULT_HELP = [
+  "Usage: claude [options] [command] [prompt]",
+  "  --permission-mode <mode>  Permission mode to use for the session (choices:",
+  "                            \"acceptEdits\", \"bypassPermissions\", \"default\",",
+  "                            \"dontAsk\", \"plan\")",
+  "  --tools <tools...>        Specify the list of available tools",
+  ""
+].join("\n");
+
+test("claudeHelpPermissionMode: manual only when the CLI lists it instead of default", () => {
+  assert.equal(claudeHelpPermissionMode(MANUAL_HELP), "manual");
+  assert.equal(claudeHelpPermissionMode(DEFAULT_HELP), "default");
+  // Both listed: keep the long-standing name.
+  assert.equal(claudeHelpPermissionMode(MANUAL_HELP.replace('\"manual\"', '\"manual\", \"default\"')), "default");
+  // Unknown help keeps the old value rather than guessing.
+  assert.equal(claudeHelpPermissionMode(FAKE_HELP), "default");
+  assert.equal(claudeHelpPermissionMode(""), "default");
+  assert.deepEqual(
+    claudeModeToolArgs("companion", { permissionMode: "manual" }).slice(0, 2),
+    ["--permission-mode", "manual"]
+  );
+  // Anything else is never forwarded to the CLI.
+  assert.deepEqual(
+    claudeModeToolArgs("companion", { permissionMode: "bypassPermissions" }).slice(0, 2),
+    ["--permission-mode", "default"]
+  );
+});
+
+test("a CLI that lists only the manual mode gets --permission-mode manual", (t) => {
+  const { workspace, chat } = setup(t, { help: MANUAL_HELP });
+  for (const mode of ["companion", "advisor", "maintenance"]) {
+    const invocation = chat.buildProviderInvocation("claude", "hi", workspace, mode, null, "", null, {});
+    try {
+      assert.equal(flagValue(invocation.args, "--permission-mode"), "manual", `${mode}: manual`);
+    } finally {
+      cleanup(invocation);
+    }
+  }
 });
 
 test("Claude turns carry the mode's flags; the agent flag stays agent-only", (t) => {

@@ -552,6 +552,12 @@ function initWindows() {
   // Stable channel by default; prereleases only for the opt-in developer flag.
   winUpdater.allowPrerelease = onPrereleaseChannel();
   winUpdater.on("update-available", async (info) => {
+    // Read the manual-check flag before the await below: checkForUpdates()
+    // resolves right after emitting this event, and checkNow's done() clears
+    // the flag while the release notes are still being fetched, which turned
+    // a manual check's dialog into a notification.
+    const manual = manualWinCheck;
+    manualWinCheck = false;
     const version = info?.version || "";
     let body = "";
     try {
@@ -561,8 +567,7 @@ function initWindows() {
       /* keep body empty */
     }
     pending = { version, action: "download", body };
-    if (manualWinCheck) {
-      manualWinCheck = false;
+    if (manual) {
       offerWindowsDownload(version, body);
     } else {
       notify(

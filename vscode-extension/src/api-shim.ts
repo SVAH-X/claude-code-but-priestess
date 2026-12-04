@@ -91,8 +91,12 @@ ${isChat
   ? `
   window.chatApi = {
     send: function (text) {
+      // A bridge failure comes back as { ok: false, error } (or a timeout
+      // rejection), not as the tray's { ok: false, reason }.
       return window.__prts_request("chat:send", { text: text }).then(function (r) {
-        return { ok: r.ok, reason: r.reason, queued: r.queued, queueLength: r.queueLength };
+        return { ok: r.ok, reason: r.reason || r.error, queued: r.queued, queueLength: r.queueLength };
+      }, function (e) {
+        return { ok: false, reason: (e && e.message) || "error" };
       });
     },
     cancel: function () {
@@ -106,6 +110,14 @@ ${isChat
     },
     getHistory: function () {
       return window.__prts_request("chat:get-history").then(function (r) {
+        // A view opened while a turn runs missed that turn's "running"
+        // status: replay it, or Stop stays disabled and the reply streams
+        // into an idle view. Listeners run before the history renders.
+        if (r.busy === true) {
+          for (const fn of (eventHandlers["chat:status"] || []).slice()) {
+            try { fn({ type: "chat:status", status: "running" }); } catch (_) { /* ignore */ }
+          }
+        }
         return r.history || [];
       });
     },

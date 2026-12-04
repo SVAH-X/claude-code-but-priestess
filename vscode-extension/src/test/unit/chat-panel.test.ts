@@ -121,27 +121,38 @@ describe("chat-panel message routing", () => {
       type: "chat:get-history:result",
       reqId: "5",
       history: [{ role: "user", text: "a" }],
-    });
-  });
-  describe("html preview", () => {
-    it("opens generated HTML in the Simple Browser with a tracked temp file", () => {
-      resetVscodeStub();
-      const { provider } = makeHarness();
-      (provider as any).openHtmlInBrowser("<h1>hi</h1>");
-      const tempDirs = (provider as any).tempDirs as string[];
-      assert.strictEqual(tempDirs.length, 1);
-      const previewDir = tempDirs[0]; // dispose() empties the array in place
-      const executed = vscodeStub.commands._executed as any[];
-      assert.strictEqual(executed[0].cmd, "vscode.openWith");
-      assert.strictEqual(executed[0].args[1], "simpleBrowser");
-      (provider as any).dispose();
-      assert.ok(!fs.existsSync(previewDir), "dispose should remove the preview dir");
+      busy: false,
     });
 
-    it("rejects empty HTML without creating temp files", () => {
+    // A view opened mid-turn learns the turn is running from this reply.
+    (provider as any).handleWebviewMessage({ type: "chat:get-history", reqId: "6" }, webview);
+    ws.pending[1].resolve({ history: [], busy: true });
+    await wait(0);
+    assert.strictEqual(posted[1].busy, true);
+  });
+  describe("html preview", () => {
+    it("opens generated HTML in a sandboxed webview tab, not via a temp file", () => {
+      resetVscodeStub();
+      const { provider } = makeHarness();
+      (provider as any).openHtmlInBrowser("<h1>hi</h1><script>1</script>");
+      const panels = vscodeStub.window._webviewPanels as any[];
+      assert.strictEqual(panels.length, 1);
+      assert.strictEqual(panels[0].webview.html, "<h1>hi</h1><script>1</script>");
+      assert.strictEqual(panels[0].options.enableScripts, true, "her pages may need their scripts");
+      assert.deepStrictEqual(panels[0].options.localResourceRoots, [], "no local file access");
+      assert.strictEqual((provider as any).tempDirs.length, 0);
+      assert.strictEqual(
+        (vscodeStub.commands._executed as any[]).some((c) => c.cmd === "vscode.openWith"),
+        false,
+        "\"simpleBrowser\" is no registered editor: openWith showed the file as text"
+      );
+    });
+
+    it("rejects empty HTML without opening anything", () => {
       resetVscodeStub();
       const { provider } = makeHarness();
       (provider as any).openHtmlInBrowser("   ");
+      assert.strictEqual((vscodeStub.window._webviewPanels as any[]).length, 0);
       assert.strictEqual((provider as any).tempDirs.length, 0);
       const errors = (vscodeStub.window._messages as any[]).filter((m) => m.kind === "error");
       assert.ok(errors.some((m) => m.text.includes("没有可预览")), "empty HTML must be rejected");

@@ -72,7 +72,12 @@ function windowsCommandArgs(command, args = []) {
   return ["/d", "/s", "/c", `"${windowsCommandLine(command, args)}"`];
 }
 
+// Every caller runs a console CLI (claude / codex) from the GUI process. On
+// Windows such a child gets a console window of its own unless it is hidden,
+// so each turn would flash one; windowsHide is the default (no effect
+// elsewhere), and a caller can still pass windowsHide: false.
 function spawnCli(command, args = [], options = {}) {
+  options = { windowsHide: true, ...options };
   if (isWindowsCommandScript(command)) {
     return spawn(process.env.ComSpec || "cmd.exe", windowsCommandArgs(command, args), {
       ...options,
@@ -87,6 +92,7 @@ function spawnCli(command, args = [], options = {}) {
 }
 
 function spawnCliSync(command, args = [], options = {}) {
+  options = { windowsHide: true, ...options };
   if (isWindowsCommandScript(command)) {
     return spawnSync(process.env.ComSpec || "cmd.exe", windowsCommandArgs(command, args), {
       ...options,

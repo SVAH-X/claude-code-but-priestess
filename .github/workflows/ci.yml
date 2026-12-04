@@ -28,17 +28,17 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node-version: [20, 22]
+        node-version: [22, 24]
     defaults:
       run:
         # Git Bash on Windows. `npm test` itself still runs its script through
         # cmd.exe there, exactly as on a Windows developer machine.
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -70,17 +70,17 @@ jobs:
       # Launches a real VS Code instance headlessly (xvfb) and downloads VS Code
       # on first run, so it runs once rather than on every matrix cell.
       - name: VS Code extension integration tests
-        if: runner.os == 'Linux' && matrix.node-version == 22
+        if: runner.os == 'Linux' && matrix.node-version == 24
         working-directory: vscode-extension
         run: xvfb-run -a npm run test:integration
 
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 

@@ -448,6 +448,7 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
               type: "chat:get-history:result",
               reqId: msg.reqId,
               history: res.history,
+              busy: res.busy === true,
             });
           })
           .catch((err: any) => {
@@ -494,8 +495,8 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
         this.applyFix(msg.filePath, msg.newCode);
         break;
       case "html:open-in-browser":
-        // Open the generated HTML in the built-in Simple Browser (sandboxed)
-        // rather than the system browser - see openHtmlInBrowser().
+        // Open the generated HTML in a sandboxed VS Code webview tab rather
+        // than the system browser - see openHtmlInBrowser().
         this.openHtmlInBrowser(msg.html);
         break;
       case "preview:open":
@@ -561,11 +562,13 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
   }
 
   /**
-   * Opens assistant-generated HTML in the VS Code Simple Browser (built-in,
-   * sandboxed) instead of the system browser: the content comes from the
-   * model and may contain scripts, so keeping it inside VS Code avoids
-   * exposing it to the user's default browser with full local privileges.
-   * The temp file is tracked for cleanup on dispose(), same as fix diffs.
+   * Opens assistant-generated HTML in its own VS Code editor tab (a webview
+   * panel). The content comes from the model and may run scripts, so it stays
+   * inside VS Code's webview sandbox instead of the system browser: no local
+   * resource roots (no file access) and no message handler (it cannot drive
+   * the extension). The `vscode.openWith(file, "simpleBrowser")` used before
+   * named no registered editor - the Simple Browser only loads http(s) URLs -
+   * so the button opened the file as plain text.
    */
   private openHtmlInBrowser(html: string) {
     if (typeof html !== "string" || !html.trim()) {
@@ -573,10 +576,13 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
       return;
     }
     try {
-      const tmpDir = this.createTempDir("prts-preview-");
-      const tmpFile = path.join(tmpDir, "preview.html");
-      fs.writeFileSync(tmpFile, html, "utf8");
-      vscode.commands.executeCommand("vscode.openWith", vscode.Uri.file(tmpFile), "simpleBrowser");
+      const panel = vscode.window.createWebviewPanel(
+        "prts.htmlPreview",
+        "PRTS HTML 预览",
+        { viewColumn: vscode.ViewColumn.Beside, preserveFocus: false },
+        { enableScripts: true, localResourceRoots: [] }
+      );
+      panel.webview.html = html;
     } catch (err) {
       vscode.window.showErrorMessage("PRTS: 打开预览失败 — " + (err as Error).message);
     }

@@ -90,10 +90,23 @@ function classifyCodexRejection(text) {
   return "";
 }
 
+// The CLI could not resume the session it was handed: Claude's "No
+// conversation found with session ID", Codex's "No saved session found with
+// ID", "no rollout found for thread id" or "thread not found" (its rollout was
+// deleted, archived or never synced to this machine). Shared by the popover
+// and the VS Code bridge so both recognise the same messages.
+const LOST_SESSION_RE =
+  /no conversation found|no saved session found|no rollout found|(?:session|thread|conversation|rollout).*not found|invalid.*(?:session|thread|conversation)/i;
+
+function isLostSessionError(text) {
+  return LOST_SESSION_RE.test(String(text || ""));
+}
+
 module.exports = {
   classifyCodexRejection,
   codexEventErrorText,
   isCodexModelMetadataWarning,
   isCodexModelUnavailableError,
-  isCodexReasoningEffortUnavailableError
+  isCodexReasoningEffortUnavailableError,
+  isLostSessionError
 };

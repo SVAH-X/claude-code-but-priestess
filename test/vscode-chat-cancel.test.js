@@ -163,3 +163,34 @@ test("Stop mid-turn reports idle(cancelled) once and the next turn is clean", as
   assert.equal(idles()[0].cancelled, undefined);
   assert.equal(idles()[0].error, undefined);
 });
+
+test("queued messages are announced, and a Stop clears the count before its idle", async () => {
+  const events = [];
+  const unsubscribe = vscodeChat.subscribe((event) => {
+    if (event.kind === "queue" || event.kind === "status") events.push(event);
+  });
+  try {
+    // Queued behind a running turn, then drained when it ends.
+    assert.equal(vscodeChat.send("第一条", null).ok, true);
+    await waitFor(() => vscodeChat.isBusy());
+    const queued = vscodeChat.send("第二条", null);
+    assert.equal(queued.queued, true);
+    assert.deepEqual(events.filter((e) => e.kind === "queue").map((e) => e.length), [1]);
+    await waitFor(() => events.filter((e) => e.kind === "status" && e.status === "idle").length === 2);
+    const order = events.map((e) => (e.kind === "queue" ? `queue:${e.length}` : `status:${e.status}`));
+    // The first idle arrives while one message is still queued (the webview
+    // stays "running"), then the count drops as the queued turn starts.
+    assert.deepEqual(order.slice(0, 4), ["status:running", "queue:1", "status:idle", "queue:0"], order.join(" "));
+
+    // A Stop with something queued resets the count ahead of idle(cancelled).
+    events.length = 0;
+    assert.equal(vscodeChat.send("第三条", null).ok, true);
+    await waitFor(() => vscodeChat.isBusy());
+    vscodeChat.send("第四条", null);
+    vscodeChat.cancel();
+    const tail = events.map((e) => (e.kind === "queue" ? `queue:${e.length}` : `status:${e.status}${e.cancelled ? "(cancelled)" : ""}`));
+    assert.deepEqual(tail.slice(-2), ["queue:0", "status:idle(cancelled)"], tail.join(" "));
+  } finally {
+    unsubscribe();
+  }
+});

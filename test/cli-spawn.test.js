@@ -212,3 +212,30 @@ test("the Codex effort override survives a Windows .cmd shim", () => {
   assert.equal(line.includes("^"), false, line);
   assert.equal(line.includes("\\\""), false, "no embedded quotes to flip cmd's state");
 });
+
+test("CLI spawns hide the console window by default (a GUI parent would flash one per turn)", () => {
+  const calls = [];
+  const record = (command, args, opts) => {
+    calls.push({ command, args, opts });
+    const proc = new EventEmitter();
+    proc.pid = 7;
+    return proc;
+  };
+  const { spawnCli, spawnCliSync } = loadWithSpawn(record, (command, args, opts) => {
+    calls.push({ command, args, opts, sync: true });
+    return { status: 0, stdout: "", stderr: "" };
+  });
+  withPlatform("win32", () => {
+    spawnCli("C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd", ["-p"], { cwd: "C:\\" });
+    spawnCli("C:\\Users\\me\\.local\\bin\\claude.exe", ["-p"], {});
+    spawnCliSync("C:\\Users\\me\\AppData\\Roaming\\npm\\codex.cmd", ["--version"], {});
+    spawnCli("C:\\tools\\codex.exe", [], { windowsHide: false });
+  });
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls.map((call) => call.opts.windowsHide), [true, true, true, false]);
+  // The .cmd path still goes through cmd.exe with the hand-quoted line, and
+  // the caller's own options survive.
+  assert.equal(calls[0].opts.windowsVerbatimArguments, true);
+  assert.equal(calls[0].opts.cwd, "C:\\");
+  assert.equal(calls[1].opts.shell, false);
+});

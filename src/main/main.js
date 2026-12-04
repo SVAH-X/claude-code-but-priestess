@@ -22,7 +22,7 @@ const platform = require("./platform");
 const proactive = require("./proactive");
 const updater = require("./updater");
 const priestessProvider = require("./priestess-provider");
-const { spawnCli } = require("./cli-spawn");
+const { spawnCli, killProcessTree } = require("./cli-spawn");
 const {
   compatibleReasoningEffort,
   findCatalogModel,
@@ -1380,11 +1380,8 @@ function refreshCodexModelPresetsInBackground(command, version) {
     });
     const timer = setTimeout(() => {
       killed = true;
-      try {
-        proc.kill();
-      } catch {
-        /* ignore */
-      }
+      // A Windows .cmd shim runs under cmd.exe: kill the tree, not just cmd.
+      killProcessTree(proc);
     }, 8000);
     proc.stdout.on("data", (chunk) => {
       if (stdout.length < 8 * 1024 * 1024) stdout += chunk.toString("utf8");
@@ -1824,6 +1821,7 @@ function restartApp() {
   // app.exit() skips before-quit — kill mid-turn CLI subprocesses explicitly
   // so they don't keep running (and billing) past the restart.
   cancelRunningChats();
+  flushConversationSave();
   app.relaunch();
   app.exit(0);
 }
@@ -1887,7 +1885,19 @@ function loadConversation() {
 
 function scheduleSaveConversation() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(saveConversation, 600);
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveConversation();
+  }, 600);
+}
+
+// Exit paths: write a save that is still waiting out its debounce, or the
+// last reply is lost (restartApp's app.exit() skips before-quit entirely).
+function flushConversationSave() {
+  if (!saveTimer) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  saveConversation();
 }
 
 function saveConversation() {
@@ -2223,6 +2233,7 @@ app.on("before-quit", () => {
   // (consuming quota / resources) with no UI attached. The updater's relaunch
   // (mac swap script, Windows quitAndInstall) goes through app.quit() too.
   cancelRunningChats();
+  flushConversationSave();
   try { wsServer.stop(); } catch (_) { /* ignore */ }
 });
 

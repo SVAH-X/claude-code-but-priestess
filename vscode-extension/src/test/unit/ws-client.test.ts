@@ -203,6 +203,36 @@ describe("ws-client", () => {
     assert.strictEqual(focusMsg.reqId, undefined, "notifications carry no reqId");
   });
 
+  it("sends what was queued between socket open and auth:ok once authenticated", async () => {
+    wss = await startServer();
+    const received: any[] = [];
+    let release: (() => void) | null = null;
+    wss.on("connection", (ws) => {
+      ws.on("message", (data: Buffer) => {
+        const msg = JSON.parse(String(data));
+        received.push(msg);
+        // Hold auth:ok back until the test has queued a message in the gap.
+        if (msg.type === "auth" && msg.token === TOKEN) {
+          release = () => ws.send(JSON.stringify({ type: "auth:ok", version: "test" }));
+        }
+      });
+    });
+    const root = makeDataRoot();
+    writePortFile(root, serverPort(wss));
+
+    client = new WsClient(makeContext() as any);
+    await waitForMsg(received, (m) => m.type === "auth");
+    // The socket is open, the client not yet authenticated: this is buffered
+    // after the open-time flush already ran.
+    client.notify("vscode:focus", { focused: false });
+    await wait(50);
+    assert.strictEqual(received.some((m) => m.type === "vscode:focus"), false);
+    release!();
+    await waitForConnected(client);
+    const focusMsg = await waitForMsg(received, (m) => m.type === "vscode:focus");
+    assert.strictEqual(focusMsg.focused, false);
+  });
+
   it("reconnects after the server closes and resumes authenticated", async () => {
     wss = await startServer();
     const port = serverPort(wss);
