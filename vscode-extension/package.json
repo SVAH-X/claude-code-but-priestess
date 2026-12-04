@@ -1,7 +1,7 @@
 {
   "name": "prts-vscode",
   "displayName": "PRTS — Priestess Chat Companion",
-  "version": "0.7.6",
+  "version": "0.8.0",
   "description": "Chat with Priestess (Arknights) inside VS Code, backed by your local Claude Code / Codex CLI via the PRTS tray app.",
   "publisher": "svah-x",
   "license": "PolyForm-Noncommercial-1.0.0",
